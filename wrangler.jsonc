@@ -14,8 +14,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "queue-management-db",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "database_name": "qms-personal-db",
+      "database_id": "cc43c7f7-b739-4277-a329-7c293b80f8a8",
       "migrations_dir": "migrations"
     }
   ],
