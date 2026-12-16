@@ -18,7 +18,7 @@ export function SiteHeader({ context }: SiteHeaderProps) {
         )}
         <span className="brand-copy">
           <strong>{branding.organizationName}</strong>
-          <span>{context}</span>
+          <span className={context === "Queue Dashboard" ? "brand-context brand-context--dashboard" : "brand-context"}>{context}</span>
         </span>
       </Link>
     </header>

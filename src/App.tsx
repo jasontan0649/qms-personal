@@ -8,32 +8,15 @@ import { RoutePlaceholder } from "./pages/RoutePlaceholder";
 import { QueueRegistrationPage } from "./pages/QueueRegistrationPage";
 import { QueueFindPage } from "./pages/QueueFindPage";
 import { QueueTrackingPage } from "./pages/QueueTrackingPage";
+import { PublicDashboardPage } from "./pages/PublicDashboardPage";
 
 export default function App() {
   return (
     <Routes>
       <Route element={<PublicLayout />}>
         <Route index element={<LandingPage />} />
-        <Route
-          path="dashboard"
-          element={
-            <RoutePlaceholder
-              section="Public dashboard"
-              title="Dashboard"
-              description="The overall queue dashboard will be implemented in Part 3."
-            />
-          }
-        />
-        <Route
-          path="dashboard/:serviceGroupSlug"
-          element={
-            <RoutePlaceholder
-              section="Public dashboard"
-              title="Service Group dashboard"
-              description="The Service Group queue view will be implemented in Part 3."
-            />
-          }
-        />
+        <Route path="dashboard" element={<PublicDashboardPage />} />
+        <Route path="dashboard/:serviceGroupSlug" element={<PublicDashboardPage />} />
         <Route path="queue" element={<Navigate to="/queue/new" replace />} />
         <Route path="queue/new" element={<QueueRegistrationPage />} />
         <Route path="queue/find" element={<QueueFindPage />} />
