@@ -4,13 +4,16 @@ import { StaffLayout } from "./layouts/StaffLayout";
 import { SuperAdminLayout } from "./layouts/SuperAdminLayout";
 import { LandingPage } from "./pages/LandingPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
-import { RoutePlaceholder } from "./pages/RoutePlaceholder";
 import { QueueRegistrationPage } from "./pages/QueueRegistrationPage";
 import { QueueFindPage } from "./pages/QueueFindPage";
 import { QueueTrackingPage } from "./pages/QueueTrackingPage";
 import { PublicDashboardPage } from "./pages/PublicDashboardPage";
 import { StaffLoginPage } from "./pages/StaffLoginPage";
 import { StaffTerminalPage } from "./pages/StaffTerminalPage";
+import { SuperAdminLoginPage } from "./pages/SuperAdminLoginPage";
+import { SuperAdminManagementPage } from "./pages/SuperAdminManagementPage";
+import { SuperAdminSettingsPage } from "./pages/SuperAdminSettingsPage";
+import { SuperAdminAnalyticsPage } from "./pages/SuperAdminAnalyticsPage";
 
 export default function App() {
   return (
@@ -32,46 +35,10 @@ export default function App() {
 
       <Route element={<SuperAdminLayout />}>
         <Route path="su" element={<Navigate to="/su/management" replace />} />
-        <Route
-          path="su/login"
-          element={
-            <RoutePlaceholder
-              section="Super Admin"
-              title="Super Admin Login"
-              description="Super Admin authentication will be implemented in Part 5."
-            />
-          }
-        />
-        <Route
-          path="su/management"
-          element={
-            <RoutePlaceholder
-              section="Super Admin"
-              title="Management"
-              description="Service Groups, Services, Counters and Staff management will be implemented in Part 5."
-            />
-          }
-        />
-        <Route
-          path="su/settings"
-          element={
-            <RoutePlaceholder
-              section="Super Admin"
-              title="Settings"
-              description="Application settings will be implemented in Part 5."
-            />
-          }
-        />
-        <Route
-          path="su/analytics"
-          element={
-            <RoutePlaceholder
-              section="Super Admin"
-              title="Analytics"
-              description="Analytics is reserved for a later phase."
-            />
-          }
-        />
+        <Route path="su/login" element={<SuperAdminLoginPage />} />
+        <Route path="su/management" element={<SuperAdminManagementPage />} />
+        <Route path="su/settings" element={<SuperAdminSettingsPage />} />
+        <Route path="su/analytics" element={<SuperAdminAnalyticsPage />} />
       </Route>
 
       <Route path="*" element={<NotFoundPage />} />
