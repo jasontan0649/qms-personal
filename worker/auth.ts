@@ -29,6 +29,7 @@ type SessionRow = {
   expires_at_ms: number;
 };
 
+import { pbkdf2 } from "node:crypto";
 const routes = new Hono<AuthEnv>();
 const encoder = new TextEncoder();
 const PASSWORD_SCHEME = "pbkdf2-sha256";
@@ -169,27 +170,23 @@ function constantTimeEqual(left: Uint8Array, right: Uint8Array): boolean {
 }
 
 async function derivePasswordBits(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
-  const passwordKey = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(password),
-    "PBKDF2",
-    false,
-    ["deriveBits"],
-  );
+  return new Promise<Uint8Array>((resolve, reject) => {
+    pbkdf2(
+      password,
+      salt,
+      iterations,
+      PASSWORD_DERIVED_BITS / 8,
+      "sha256",
+      (error, derivedKey) => {
+        if (error) {
+          reject(error);
+          return;
+        }
 
-  // Web Crypto's current TypeScript definitions require an ArrayBuffer-backed
-  // BufferSource. Copy the supplied bytes into an owned ArrayBuffer so this
-  // remains compatible with newer TypeScript DOM library definitions.
-  const saltBuffer: ArrayBuffer = new ArrayBuffer(salt.byteLength);
-  new Uint8Array(saltBuffer).set(salt);
-
-  const derived = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt: saltBuffer, iterations },
-    passwordKey,
-    PASSWORD_DERIVED_BITS,
-  );
-
-  return new Uint8Array(derived);
+        resolve(new Uint8Array(derivedKey));
+      },
+    );
+  });
 }
 
 export async function hashPassword(password: string): Promise<string> {
