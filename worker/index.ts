@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
 import authRoutes, { type AuthBindings } from "./auth";
+import staffRoutes from "./staff";
+import { DEFAULT_TIME_ZONE, getApplicationTimeZone, getBusinessDate, isValidTimeZone, nowIso, publishQueueChange } from "./shared";
 
 type Bindings = AuthBindings;
 
@@ -38,59 +40,15 @@ type DashboardQueueRow = {
 };
 
 const app = new Hono<AppEnv>().basePath("/api");
-const DEFAULT_TIME_ZONE = "Asia/Kuala_Lumpur";
 const DEFAULT_QUEUE_PADDING = 3;
 
 function failure(message: string, status = 400): Response {
   return Response.json({ error: message }, { status });
 }
 
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
 function randomHex(byteLength = 32): string {
   const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
   return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
-}
-
-function isValidTimeZone(value: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function getSetting(
-  db: D1Database,
-  key: string,
-  fallback: string,
-): Promise<string> {
-  const row = await db
-    .prepare("SELECT config_value FROM Config_File WHERE config_key = ?")
-    .bind(key)
-    .first<{ config_value: string | null }>();
-
-  return row?.config_value ?? fallback;
-}
-
-async function getApplicationTimeZone(db: D1Database): Promise<string> {
-  const configured = await getSetting(db, "app.timezone", DEFAULT_TIME_ZONE);
-  return isValidTimeZone(configured) ? configured : DEFAULT_TIME_ZONE;
-}
-
-function getBusinessDate(date: Date, timeZone: string): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(date);
-
-  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return `${values.year}-${values.month}-${values.day}`;
 }
 
 function normaliseStudentId(value: unknown): string | null {
@@ -104,29 +62,6 @@ function normaliseEmail(value: unknown): string | null {
   const email = value.trim().toLowerCase();
   if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
   return email;
-}
-
-async function publishQueueChange(env: Bindings, action: string): Promise<void> {
-  try {
-    const id = env.LIVE_HUB.idFromName("qms-personal-global");
-    const hub = env.LIVE_HUB.get(id);
-    const response = await hub.fetch("https://qms-live-hub/broadcast", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        type: "queue.changed",
-        action,
-        occurred_at: nowIso(),
-      }),
-    });
-
-    if (!response.ok) {
-      console.error("Queue notification failed", response.status);
-    }
-  } catch (err) {
-    // A notification failure must not undo an already committed queue operation.
-    console.error("Queue notification failed", err);
-  }
 }
 
 async function readJson<T>(request: Request): Promise<T | null> {
@@ -271,7 +206,6 @@ async function loadDashboard(
       CASE WHEN q.status = 'waiting' THEN 1 ELSE 0 END ASC,
       CASE WHEN q.status = 'waiting' THEN q.priority_level ELSE 0 END DESC,
       CASE
-        WHEN q.status = 'waiting' AND q.priority_level = 1 THEN q.arrival_at
         WHEN q.status = 'waiting' THEN q.current_queue_entered_at
         ELSE q.called_at
       END ASC,
@@ -485,17 +419,9 @@ app.get("/public/queues/:publicRef", async (c) => {
               OR (
                 ahead.priority_level = q.priority_level
                 AND (
-                  CASE WHEN ahead.priority_level = 1 THEN ahead.arrival_at
-                       ELSE ahead.current_queue_entered_at END
-                  <
-                  CASE WHEN q.priority_level = 1 THEN q.arrival_at
-                       ELSE q.current_queue_entered_at END
+                  ahead.current_queue_entered_at < q.current_queue_entered_at
                   OR (
-                    CASE WHEN ahead.priority_level = 1 THEN ahead.arrival_at
-                         ELSE ahead.current_queue_entered_at END
-                    =
-                    CASE WHEN q.priority_level = 1 THEN q.arrival_at
-                         ELSE q.current_queue_entered_at END
+                    ahead.current_queue_entered_at = q.current_queue_entered_at
                     AND ahead.id < q.id
                   )
                 )
@@ -620,7 +546,8 @@ app.post("/public/queues/find", async (c) => {
   });
 });
 
-// Authentication routes are kept separate from public queue operations.
+// Staff operations and authentication are mounted as separate route groups.
+app.route("/", staffRoutes);
 app.route("/", authRoutes);
 
 app.notFound((c) => c.json({ error: "API route not found." }, 404));
