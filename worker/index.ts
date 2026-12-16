@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
 import authRoutes, { type AuthBindings } from "./auth";
 import staffRoutes from "./staff";
+import adminRoutes from "./admin";
 import { DEFAULT_TIME_ZONE, getApplicationTimeZone, getBusinessDate, isValidTimeZone, nowIso, publishQueueChange } from "./shared";
 
 type Bindings = AuthBindings;
@@ -41,6 +42,21 @@ type DashboardQueueRow = {
 
 const app = new Hono<AppEnv>().basePath("/api");
 const DEFAULT_QUEUE_PADDING = 3;
+
+function getLocalOperatingTime(date: Date, timeZone: string): { weekday: string; time: string } {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return {
+    weekday: String(values.weekday ?? "").slice(0, 3).toLowerCase(),
+    time: `${values.hour}:${values.minute}`,
+  };
+}
 
 function failure(message: string, status = 400): Response {
   return Response.json({ error: message }, { status });
@@ -263,7 +279,7 @@ app.post("/public/queues", async (c) => {
     c.env.DB.prepare(`
       SELECT config_key, config_value
       FROM Config_File
-      WHERE config_key IN ('app.timezone', 'queue.registration_enabled', 'queue.number_padding')
+      WHERE config_key IN ('app.timezone', 'queue.registration_enabled', 'queue.number_padding', 'queue.operating_hours_enabled', 'queue.open_time', 'queue.close_time', 'queue.operating_days', 'queue.closed_dates')
     `).all<{ config_key: string; config_value: string | null }>(),
     c.env.DB.prepare(`
       SELECT
@@ -290,7 +306,26 @@ app.post("/public/queues", async (c) => {
   const configuredTimeZone = settings.get("app.timezone") || DEFAULT_TIME_ZONE;
   const timeZone = isValidTimeZone(configuredTimeZone) ? configuredTimeZone : DEFAULT_TIME_ZONE;
   const timestamp = nowIso();
-  const queueDate = getBusinessDate(new Date(timestamp), timeZone);
+  const now = new Date(timestamp);
+  const queueDate = getBusinessDate(now, timeZone);
+
+  if ((settings.get("queue.operating_hours_enabled") ?? "false").toLowerCase() === "true") {
+    const local = getLocalOperatingTime(now, timeZone);
+    const openTime = settings.get("queue.open_time") || "08:00";
+    const closeTime = settings.get("queue.close_time") || "17:00";
+    let operatingDays: unknown = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    let closedDates: unknown = [];
+    try {
+      operatingDays = JSON.parse(settings.get("queue.operating_days") || '["mon","tue","wed","thu","fri","sat","sun"]');
+    } catch { operatingDays = []; }
+    try { closedDates = JSON.parse(settings.get("queue.closed_dates") || "[]"); } catch { closedDates = []; }
+    const dayIsOpen = Array.isArray(operatingDays) && operatingDays.includes(local.weekday);
+    const dateIsClosed = Array.isArray(closedDates) && closedDates.includes(queueDate);
+    const timeIsOpen = local.time >= openTime && local.time < closeTime;
+    if (!dayIsOpen || dateIsClosed || !timeIsOpen) {
+      return failure("Queue registration is currently outside operating hours.", 503);
+    }
+  }
 
   const configuredPadding = Number(settings.get("queue.number_padding") || DEFAULT_QUEUE_PADDING);
   const numberPadding = Number.isInteger(configuredPadding)
@@ -547,6 +582,7 @@ app.post("/public/queues/find", async (c) => {
 });
 
 // Staff operations and authentication are mounted as separate route groups.
+app.route("/", adminRoutes);
 app.route("/", staffRoutes);
 app.route("/", authRoutes);
 
