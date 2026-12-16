@@ -5,6 +5,9 @@ import { SuperAdminLayout } from "./layouts/SuperAdminLayout";
 import { LandingPage } from "./pages/LandingPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { RoutePlaceholder } from "./pages/RoutePlaceholder";
+import { QueueRegistrationPage } from "./pages/QueueRegistrationPage";
+import { QueueFindPage } from "./pages/QueueFindPage";
+import { QueueTrackingPage } from "./pages/QueueTrackingPage";
 
 export default function App() {
   return (
@@ -32,36 +35,9 @@ export default function App() {
           }
         />
         <Route path="queue" element={<Navigate to="/queue/new" replace />} />
-        <Route
-          path="queue/new"
-          element={
-            <RoutePlaceholder
-              section="Student portal"
-              title="Get a Number"
-              description="Queue registration will be implemented in Part 2."
-            />
-          }
-        />
-        <Route
-          path="queue/find"
-          element={
-            <RoutePlaceholder
-              section="Student portal"
-              title="Find My Queues"
-              description="Queue lookup will be implemented in Part 2."
-            />
-          }
-        />
-        <Route
-          path="queue/:publicRef"
-          element={
-            <RoutePlaceholder
-              section="Student portal"
-              title="Queue Tracking"
-              description="Individual queue tracking will be implemented in Part 2."
-            />
-          }
-        />
+        <Route path="queue/new" element={<QueueRegistrationPage />} />
+        <Route path="queue/find" element={<QueueFindPage />} />
+        <Route path="queue/:publicRef" element={<QueueTrackingPage />} />
       </Route>
 
       <Route element={<StaffLayout />}>
