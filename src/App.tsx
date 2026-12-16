@@ -9,6 +9,8 @@ import { QueueRegistrationPage } from "./pages/QueueRegistrationPage";
 import { QueueFindPage } from "./pages/QueueFindPage";
 import { QueueTrackingPage } from "./pages/QueueTrackingPage";
 import { PublicDashboardPage } from "./pages/PublicDashboardPage";
+import { StaffLoginPage } from "./pages/StaffLoginPage";
+import { StaffTerminalPage } from "./pages/StaffTerminalPage";
 
 export default function App() {
   return (
@@ -24,26 +26,8 @@ export default function App() {
       </Route>
 
       <Route element={<StaffLayout />}>
-        <Route
-          path="staff/login"
-          element={
-            <RoutePlaceholder
-              section="Staff"
-              title="Staff Login"
-              description="Staff authentication and counter selection will be implemented in Part 4."
-            />
-          }
-        />
-        <Route
-          path="staff"
-          element={
-            <RoutePlaceholder
-              section="Staff"
-              title="Staff Workspace"
-              description="The staff queue terminal will be implemented in Part 4."
-            />
-          }
-        />
+        <Route path="staff/login" element={<StaffLoginPage />} />
+        <Route path="staff" element={<StaffTerminalPage />} />
       </Route>
 
       <Route element={<SuperAdminLayout />}>

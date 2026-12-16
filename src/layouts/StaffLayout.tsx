@@ -5,8 +5,8 @@ import { SiteHeader } from "../components/SiteHeader";
 export function StaffLayout() {
   return (
     <div className="site-layout">
-      <SiteHeader context="Staff workspace" />
-      <main className="content-shell content-shell--workspace">
+      <SiteHeader context="Staff Terminal" />
+      <main className="content-shell content-shell--workspace content-shell--staff">
         <Outlet />
       </main>
       <SiteFooter />

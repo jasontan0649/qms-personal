@@ -5,6 +5,11 @@ export type LoginCredentials = {
   password: string;
 };
 
+export type StaffAssignedCounter = {
+  id: number;
+  display_name: string;
+};
+
 export type StaffSession = {
   authenticated: true;
   user: {
@@ -12,7 +17,7 @@ export type StaffSession = {
     username: string;
     display_name: string;
     role: string;
-    counters: unknown[];
+    counters: StaffAssignedCounter[];
   };
 };
 
