@@ -1,117 +1,131 @@
-# Queue Management System MVP
+# QMS Personal
 
-A small, open-source proof of concept for a web-based queue management system. It demonstrates visitor/student ticket registration, ticket tracking and cancellation, a counter console, inter-counter transfers, a public lobby display, Cloudflare D1, and global WebSocket notifications through a Durable Object.
+A minimalist Queue Management System built as an independent personal development project.
 
-## Scope and limitations
+## Stack
 
-- This is a prototype, not a production-ready service desk system.
-- Staff console and staff-operation API routes are intentionally unauthenticated. Do not enter real personal information or expose this version for live operations. Add authentication, server-side authorisation, rate limiting and audit controls before production use.
-- The privacy-consent field and checkbox demonstrate a consent capture flow; they are not a legal compliance implementation.
-- SMTP/email notifications, reports, survey integration and automated backups are not included in this MVP.
-- Live updates use one global SQLite-backed Durable Object hub. Events contain no names, reference numbers, email addresses or handover notes; clients reload data through REST endpoints.
-- Seed data is generic demonstration content. Replace the sample service groups, categories and counters for your own use case.
+- Frontend: React, TypeScript, Vite and React Router (route-based UI is the next frontend milestone)
+- API: Hono on Cloudflare Workers
+- Database: Cloudflare D1 (SQLite)
+- Real-time: Durable Objects WebSockets using the Hibernation API
+- Local development and deployment: Wrangler
+
+## Current implementation status
+
+### Database
+
+- `0001_initial_schema.sql`: original baseline.
+- `0002_seed_demo_data.sql`: generic demonstration master data.
+- `0003_qms_schema_update.sql`: Service Group slugs/colours, many-to-many Counter and Staff assignments, service-aware queue records, daily numbering sequence and default configuration.
+
+### Backend
+
+The first public API tranche is implemented in `worker/index.ts`:
+
+- `GET /api/health`
+- `GET /api/live`
+- `GET /api/public/bootstrap`
+- `GET /api/public/dashboard`
+- `GET /api/public/dashboard/:serviceGroupSlug`
+- `POST /api/public/queues`
+- `GET /api/public/queues/:publicRef`
+- `POST /api/public/queues/find`
+
+Staff authentication/operations and Super Admin management APIs are the next backend tranche. They are not exposed as unauthenticated routes.
+
+### Frontend
+
+The repository still contains the earlier tab-based prototype UI. It has not yet been replaced with the agreed route-based public, staff and Super Admin pages. Do not treat the existing prototype screens as the final UI.
 
 ## Requirements
 
-- Node.js 20.19+ or 22.12+
+- Node.js compatible with the installed Wrangler version (the current lockfile includes Wrangler 4.173.x).
 - npm
-- Git (recommended)
-- A Cloudflare account is needed for remote deployment; local development does not require Cloudflare login.
+- Git
+- A Cloudflare account for remote D1 and deployment.
 
-## 1. Install dependencies
+## Local development
+
+Install dependencies:
 
 ```bash
 npm install
 ```
 
-## 2. Run locally
+Apply local D1 migrations:
 
 ```bash
 npm run db:local
+```
+
+Start the application:
+
+```bash
 npm run dev
 ```
 
-Open the local URL printed by Vite. The Cloudflare Vite plugin runs the Worker locally and provides a local D1 database binding.
+The Cloudflare Vite plugin runs the Worker locally and binds it to the local D1 database.
 
-The default business timezone is UTC. To use another timezone for daily queue-number resets, change `BUSINESS_TIME_ZONE` in `wrangler.jsonc` to a valid IANA timezone, for example `Europe/London` or `America/New_York`.
+## Remote D1
 
-## 3. Create a remote D1 database
+The personal remote database is configured in `wrangler.jsonc`:
 
-```bash
-npx wrangler login
-npx wrangler d1 create queue-management-db --location apac
-```
+- Worker: `qms-personal`
+- D1 database: `qms-personal-db`
+- Binding: `DB`
 
-Copy the returned database ID into `wrangler.jsonc`, replacing `REPLACE_WITH_YOUR_D1_DATABASE_ID`. Keep the D1 binding name as `DB` and the database name as `queue-management-db`.
-
-Apply the schema and generic seed data:
+Apply migrations:
 
 ```bash
 npm run db:remote
 ```
 
-## 4. Deploy
+Do not change the D1 database ID or the `DB` binding unless intentionally moving this project to another database.
+
+## API contract
+
+See [`docs/BACKEND_API_SPEC.md`](docs/BACKEND_API_SPEC.md) for request/response contracts, date/time rules, public data exposure and planned authenticated routes.
+
+## Queue number rules
+
+- The application timezone is stored in `Config_File` under `app.timezone`.
+- Default timezone: `Asia/Kuala_Lumpur`.
+- Event timestamps are stored as UTC ISO 8601 strings.
+- `queue_date` is calculated using the configured application timezone at registration.
+- The number sequence is maintained for each `(service_group_id, queue_date)`.
+- The full displayed queue number is unique for the organisation on a business date through `UNIQUE(queue_date, queue_number)`.
+- Sequence increment and queue insertion run in one D1 batch transaction.
+
+## Privacy and security status
+
+- The public dashboard API returns queue numbers and operational display fields only. It does not return Student IDs, names, email addresses, internal Queue IDs or public references.
+- The individual tracking endpoint returns Student ID and queue details, but not email or name.
+- `/api/public/queues/find` requires both Student ID and registered email address.
+- The public reference is an unguessable bearer link; anyone possessing it can access the limited tracking response until the queue is completed.
+- Login/session APIs and rate limiting have not yet been implemented. Do not use real personal information or expose this version for live operations until authentication, authorisation, rate limiting and operational safeguards are complete.
+
+## Real-time updates
+
+The Worker sends generic `queue.changed` events to one global Durable Object. The notification contains no queue reference or personal information. Clients use the event to refresh the relevant REST snapshot; no periodic JavaScript polling is used.
+
+The Durable Object uses WebSocket Hibernation so idle connections do not keep the object pinned in memory.
+
+## Deployment
+
+Build and deploy after local verification:
 
 ```bash
+npm run build
 npm run deploy
 ```
 
-Wrangler deploys the Worker and static frontend assets. Cloudflare provides a `workers.dev` URL when Workers Dev is enabled for the account.
+Before the first deployment, confirm that `wrangler.jsonc` names the personal Worker `qms-personal` and points to the personal D1 database.
 
-## 5. WebSocket live updates
+## Planned next work
 
-Each browser tab opens one WebSocket connection to `/api/live`. Local development uses `ws://`; HTTPS deployments use `wss://`. The Worker forwards the connection to one `QmsLiveHub` Durable Object, which uses the WebSocket Hibernation API and globally broadcasts a small `queue.changed` event after successful queue mutations.
-
-The browser reconnects with exponential backoff and refreshes its REST snapshot after reconnecting. To test, open the app in two browser windows, create or call a ticket in one window, and confirm the other window updates without periodic polling.
-
-## 6. Main API routes
-
-| Method | Endpoint | Purpose |
-|---|---|---|
-| GET | `/api/health` | Test Worker and D1 connectivity |
-| GET (WebSocket upgrade) | `/api/live` | Establish WS/WSS connection |
-| GET | `/api/bootstrap` | Load service groups, categories and counters |
-| GET | `/api/overview` | Public waiting counts and called ticket numbers |
-| POST | `/api/queues` | Register a ticket |
-| GET | `/api/queues/:token` | Track a ticket using its private token |
-| POST | `/api/queues/:token/cancel` | Cancel a waiting ticket |
-| GET | `/api/counters/:id/queue` | Load a counter's waiting and active queue |
-| POST | `/api/counters/:id/call-next` | Call the next ticket |
-| POST | `/api/queues/:id/action` | Recall, hold, no-show or complete |
-| POST | `/api/queues/:id/transfer` | Transfer to a destination counter |
-| GET | `/api/queues/:id/history` | Load call and transfer history |
-
-## 7. Queue ordering
-
-- New tickets are assigned to a service group based on the selected service category.
-- New tickets are not tied to a specific counter until called.
-- Express transfers receive priority and sort by original arrival time before standard tickets.
-- Standard transfers use the new `current_queue_entered_at` timestamp for FIFO ordering.
-- Both transfer modes preserve the original `arrival_at` timestamp.
-
-## 8. Known MVP limitations
-
-1. Staff operations use demo staff ID `1` and are not authenticated.
-2. Live updates use one global Durable Object; there are no service-group subscriptions or authenticated WebSocket sessions.
-3. The current prototype's queue-call workflow can be strengthened with additional transaction and concurrency controls before production.
-4. Ticket tracking uses a random public token. Treat the token as private.
-5. Staff management, role administration, session locking, SMTP and reporting exports are not implemented.
-6. Queue numbers are allocated atomically; a failed ticket insert can leave a skipped number, but should not issue a duplicate number.
-
-## 9. Suggested smoke test
-
-1. Open Visitor/Student Check-in and create tickets in different service groups.
-2. Open Counter Staff and select a counter. Call the next waiting ticket.
-3. Recall, hold and complete a ticket.
-4. Create another ticket and transfer it to a counter in another service group using Express mode.
-5. Select the destination counter and confirm the transferred ticket appears in its waiting list.
-6. Open Lobby Display and verify waiting counts and active counter numbers update.
-7. Check `/api/health` and confirm the header shows `WSS · connected`.
-8. Open the application in two browser windows and confirm a queue operation in one window triggers an update in the other.
-
-## 10. Useful documentation
-
-- React + Vite on Workers: https://developers.cloudflare.com/workers/framework-guides/web-apps/react/
-- D1 migrations: https://developers.cloudflare.com/d1/reference/migrations/
-- D1 local development: https://developers.cloudflare.com/d1/best-practices/local-development/
-- Durable Objects WebSockets: https://developers.cloudflare.com/durable-objects/best-practices/websockets/
+1. Auth session migration and staff/Super Admin authentication.
+2. Staff counter and queue-operation APIs.
+3. Super Admin management and application settings APIs.
+4. Route-based frontend and reusable dashboard.
+5. End-to-end testing and production hardening.
+6. Analytics and reporting after the core queue workflow is complete.
