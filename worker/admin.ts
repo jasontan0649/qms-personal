@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { getAuthenticatedActor, hashPassword, type AuthBindings } from "./auth";
-import { getApplicationTimeZone, getBusinessDate, isValidTimeZone, publishQueueChange, requireSameOrigin } from "./shared";
+import { getApplicationTimeZone, getBusinessDate, isValidPublicAssetUrl, isValidTimeZone, publishQueueChange, requireSameOrigin } from "./shared";
 
 type AdminEnv = { Bindings: AuthBindings };
 type ActiveFlag = 0 | 1;
@@ -799,9 +799,15 @@ function validateSetting(key: string, value: unknown): string | undefined {
     if (new Set(value).size !== value.length) return undefined;
     return JSON.stringify(value);
   }
-  const maxLength = key === "branding.description" || key === "branding.footer_text" ? 500
-    : key === "branding.logo_key" || key === "notifications.chime_key" ? 255 : 120;
-  if (value === null && (key === "branding.logo_key" || key === "notifications.chime_key")) return "";
+  if (key === "branding.logo_key" || key === "notifications.chime_key") {
+    if (value === null) return "";
+    if (typeof value !== "string") return undefined;
+    const url = value.trim();
+    if (url.length === 0) return "";
+    const kind = key === "branding.logo_key" ? "logo" : "chime";
+    return isValidPublicAssetUrl(url, kind) ? url : undefined;
+  }
+  const maxLength = key === "branding.description" || key === "branding.footer_text" ? 500 : 120;
   if (typeof value !== "string") return undefined;
   const text = value.trim();
   if (text.length > maxLength) return undefined;

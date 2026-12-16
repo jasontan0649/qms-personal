@@ -180,12 +180,12 @@ Allowlisted keys:
 | `branding.heading` | String, maximum 120 characters |
 | `branding.description` | String, maximum 500 characters |
 | `branding.footer_text` | String, maximum 500 characters |
-| `branding.logo_key` | String, maximum 255 characters; storage reference only |
-| `notifications.chime_key` | String, maximum 255 characters; storage reference only |
+| `branding.logo_key` | Optional public HTTPS URL, maximum 2,048 characters; path must end in `.svg`, `.png` or `.webp` |
+| `notifications.chime_key` | Optional public HTTPS URL, maximum 2,048 characters; path must end in `.mp3` |
 
 Unknown keys are rejected. Timezone changes affect future queue business-date calculations; existing queue dates and `timezone_at_issue` remain unchanged. When operating-hours enforcement is enabled, registration is allowed only on selected weekdays, between the configured opening time (inclusive) and closing time (exclusive), and not on a configured closed date. Times and closed dates are interpreted in `app.timezone`. Overnight schedules are not supported in this tranche. The schedule defaults to disabled, so it does not restrict registration until explicitly enabled.
 
-Logo and chime upload endpoints are not included in this tranche because an R2 bucket binding has not yet been configured. These settings only hold future asset keys.
+Logo and chime upload endpoints are not included. The existing configuration keys store direct public HTTPS URLs, so assets can be hosted on the organisation's existing website or another static host without an R2 binding. The public bootstrap endpoint returns validated `logo_url` and `chime_url` values. SVG is displayed through an image element; the Staff Terminal requires a staff member to enable sound before automatic chime playback. The chime is played when the selected Counter receives a new call or a recalled call attempt.
 
 ## 7. Deletion and history policy
 

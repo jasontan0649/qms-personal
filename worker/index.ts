@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import authRoutes, { type AuthBindings } from "./auth";
 import staffRoutes from "./staff";
 import adminRoutes from "./admin";
-import { DEFAULT_TIME_ZONE, getApplicationTimeZone, getBusinessDate, isValidTimeZone, nowIso, publishQueueChange } from "./shared";
+import { DEFAULT_TIME_ZONE, getApplicationTimeZone, getBusinessDate, getPublicAssetUrl, isValidTimeZone, nowIso, publishQueueChange } from "./shared";
 
 type Bindings = AuthBindings;
 
@@ -118,7 +118,7 @@ app.get("/live", (c) => {
 // ---------------------------------------------------------------------------
 
 app.get("/public/bootstrap", async (c) => {
-  const [groups, services] = await Promise.all([
+  const [groups, services, brandingRows] = await Promise.all([
     c.env.DB.prepare(`
       SELECT id, prefix, display_name, slug, color_hex, wait_sla_minutes
       FROM Service_Group
@@ -137,12 +137,35 @@ app.get("/public/bootstrap", async (c) => {
       WHERE s.is_active = 1 AND sg.is_active = 1
       ORDER BY sg.display_name, s.display_name
     `).all<ServiceRow>(),
+    c.env.DB.prepare(`
+      SELECT config_key, config_value
+      FROM Config_File
+      WHERE config_key IN (
+        'branding.organisation_name',
+        'branding.logo_key',
+        'branding.heading',
+        'branding.description',
+        'branding.footer_text',
+        'notifications.chime_key'
+      )
+    `).all<{ config_key: string; config_value: string | null }>(),
   ]);
 
+  const settings = new Map((brandingRows.results ?? []).map((row) => [row.config_key, row.config_value ?? ""]));
   return c.json({
     groups: groups.results,
     services: services.results,
-  });
+    branding: {
+      organization_name: settings.get("branding.organisation_name") || "Queue Management System",
+      heading: settings.get("branding.heading") || "Welcome",
+      description: settings.get("branding.description") || "Select a service to get a queue number.",
+      footer_text: settings.get("branding.footer_text") || "",
+      logo_url: getPublicAssetUrl(settings.get("branding.logo_key"), "logo"),
+    },
+    notifications: {
+      chime_url: getPublicAssetUrl(settings.get("notifications.chime_key"), "chime"),
+    },
+  }, 200, { "Cache-Control": "no-store" });
 });
 
 async function loadDashboard(

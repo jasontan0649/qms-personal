@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Button } from "../components/Button";
+import { useBranding } from "../app/branding";
 import { getSuperAdminSettings, updateSuperAdminSettings, type SuperAdminSettings } from "../services/superAdmin";
 
 const DEFAULT_SETTINGS: SuperAdminSettings = {
@@ -38,7 +39,20 @@ function isValidTimeZone(value: string) {
   }
 }
 
+function isValidAssetUrl(value: string, kind: "logo" | "chime") {
+  if (!value.trim()) return true;
+  try {
+    const url = new URL(value.trim());
+    const extensions = kind === "logo" ? [".svg", ".png", ".webp"] : [".mp3"];
+    return url.protocol === "https:" && Boolean(url.hostname) && !url.username && !url.password && !url.hash
+      && extensions.some((extension) => url.pathname.toLowerCase().endsWith(extension));
+  } catch {
+    return false;
+  }
+}
+
 export function SuperAdminSettingsPage() {
+  const branding = useBranding();
   const [settings, setSettings] = useState<SuperAdminSettings>(DEFAULT_SETTINGS);
   const [isLoading, setIsLoading] = useState(true);
   const [hasLoaded, setHasLoaded] = useState(false);
@@ -46,6 +60,7 @@ export function SuperAdminSettingsPage() {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [closedDateInput, setClosedDateInput] = useState("");
+  const [isTestingChime, setIsTestingChime] = useState(false);
 
   const load = useCallback(async () => {
     const response = await getSuperAdminSettings();
@@ -78,6 +93,30 @@ export function SuperAdminSettingsPage() {
     setClosedDateInput("");
   }
 
+  async function testChime() {
+    const url = settings["notifications.chime_key"].trim();
+    if (!url || !isValidAssetUrl(url, "chime")) {
+      setError("Enter a valid public HTTPS URL ending in .mp3 before testing the chime.");
+      return;
+    }
+    setError("");
+    setIsTestingChime(true);
+    const audio = new Audio(url);
+    audio.setAttribute("referrerpolicy", "no-referrer");
+    audio.preload = "auto";
+    audio.addEventListener("ended", () => setIsTestingChime(false), { once: true });
+    audio.addEventListener("error", () => {
+      setIsTestingChime(false);
+      setError("The chime could not be loaded. Check that the MP3 URL is publicly accessible.");
+    }, { once: true });
+    try {
+      await audio.play();
+    } catch {
+      setIsTestingChime(false);
+      setError("The browser could not play this MP3. Check the URL and browser audio permissions.");
+    }
+  }
+
   async function saveSettings(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
@@ -90,11 +129,20 @@ export function SuperAdminSettingsPage() {
       setError("Closing time must be later than opening time. Overnight schedules are not supported.");
       return;
     }
+    if (!isValidAssetUrl(settings["branding.logo_key"], "logo")) {
+      setError("Logo URL must use HTTPS and end in .svg, .png or .webp.");
+      return;
+    }
+    if (!isValidAssetUrl(settings["notifications.chime_key"], "chime")) {
+      setError("Notification chime URL must use HTTPS and end in .mp3.");
+      return;
+    }
     setIsSaving(true);
     try {
       const cleaned = { ...settings, "app.timezone": settings["app.timezone"].trim() };
       await updateSuperAdminSettings(cleaned);
       setSettings(cleaned);
+      await branding.refresh();
       setSuccess("Settings saved.");
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "Unable to save settings.");
@@ -168,8 +216,20 @@ export function SuperAdminSettingsPage() {
                 <div className="su-field su-field--full"><label htmlFor="su-footer-text">Footer text</label><textarea id="su-footer-text" rows={2} maxLength={500} value={settings["branding.footer_text"]} onChange={(event) => update("branding.footer_text", event.target.value)} /></div>
               </div>
               <div className="su-form-grid su-form-grid--asset">
-                <div className="su-field"><label htmlFor="su-logo-key">Logo asset key</label><input id="su-logo-key" maxLength={255} value={settings["branding.logo_key"]} onChange={(event) => update("branding.logo_key", event.target.value)} placeholder="e.g. branding/logo.svg" /><small>Storage reference only. Upload is not available until R2 is configured.</small></div>
-                <div className="su-field"><label htmlFor="su-chime-key">Notification chime asset key</label><input id="su-chime-key" maxLength={255} value={settings["notifications.chime_key"]} onChange={(event) => update("notifications.chime_key", event.target.value)} placeholder="e.g. audio/queue-chime.mp3" /><small>Storage reference only. Upload is not available until R2 is configured.</small></div>
+                <div className="su-field">
+                  <label htmlFor="su-logo-key">Logo URL</label>
+                  <input id="su-logo-key" type="url" maxLength={2048} value={settings["branding.logo_key"]} onChange={(event) => update("branding.logo_key", event.target.value)} placeholder="https://example.edu.my/assets/logo.svg" />
+                  <small>Public HTTPS URL. Supported formats: SVG, PNG and WebP.</small>
+                  {settings["branding.logo_key"].trim() && isValidAssetUrl(settings["branding.logo_key"], "logo") ? (
+                    <div className="su-asset-preview"><img key={settings["branding.logo_key"]} src={settings["branding.logo_key"].trim()} alt="Organisation logo preview" referrerPolicy="no-referrer" onError={(event: { currentTarget: HTMLImageElement }) => { event.currentTarget.style.display = "none"; }} /></div>
+                  ) : null}
+                </div>
+                <div className="su-field">
+                  <label htmlFor="su-chime-key">Notification chime URL</label>
+                  <input id="su-chime-key" type="url" maxLength={2048} value={settings["notifications.chime_key"]} onChange={(event) => update("notifications.chime_key", event.target.value)} placeholder="https://example.edu.my/assets/queue-chime.mp3" />
+                  <small>Public HTTPS URL to a publicly accessible MP3 file. The Staff Terminal requires sound to be enabled by the user.</small>
+                  <div className="su-asset-actions"><Button type="button" variant="secondary" onClick={() => void testChime()} disabled={isTestingChime || !settings["notifications.chime_key"].trim() || !isValidAssetUrl(settings["notifications.chime_key"], "chime")}>{isTestingChime ? "Playing…" : "Test Chime"}</Button></div>
+                </div>
               </div>
             </div>
           </section>

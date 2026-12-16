@@ -2,6 +2,34 @@ import type { AuthBindings } from "./auth";
 
 export const DEFAULT_TIME_ZONE = "Asia/Kuala_Lumpur";
 
+export type PublicAssetKind = "logo" | "chime";
+
+const PUBLIC_ASSET_EXTENSIONS: Record<PublicAssetKind, readonly string[]> = {
+  logo: [".svg", ".png", ".webp"],
+  chime: [".mp3"],
+};
+
+export function isValidPublicAssetUrl(value: unknown, kind: PublicAssetKind): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:"
+      && Boolean(url.hostname)
+      && !url.username
+      && !url.password
+      && !url.hash
+      && PUBLIC_ASSET_EXTENSIONS[kind].some((extension) => url.pathname.toLowerCase().endsWith(extension));
+  } catch {
+    return false;
+  }
+}
+
+export function getPublicAssetUrl(value: string | null | undefined, kind: PublicAssetKind): string | null {
+  const candidate = value?.trim() ?? "";
+  if (!candidate || !isValidPublicAssetUrl(candidate, kind)) return null;
+  return new URL(candidate).toString();
+}
+
 export function nowIso(): string {
   return new Date().toISOString();
 }

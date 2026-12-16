@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { useNavigate } from "react-router";
 import { queueStatusLabel } from "../app/queue";
 import {
@@ -11,6 +11,7 @@ import {
   type StaffTransferService,
 } from "../app/staff";
 import { Button } from "../components/Button";
+import { useBranding } from "../app/branding";
 import { ApiError } from "../services/api";
 import { getStaffSession, staffLogout, type StaffSession } from "../services/auth";
 import {
@@ -92,6 +93,7 @@ function WaitingQueueTable({ queues, timeZone }: { queues: StaffQueue[]; timeZon
 
 export function StaffTerminalPage() {
   const navigate = useNavigate();
+  const branding = useBranding();
   const [session, setSession] = useState<StaffSession | null>(null);
   const [counters, setCounters] = useState<StaffCounter[]>([]);
   const [selectedCounterId, setSelectedCounterId] = useState<number | null>(null);
@@ -112,6 +114,10 @@ export function StaffTerminalPage() {
   const [transferReason, setTransferReason] = useState("");
   const [handoverNote, setHandoverNote] = useState("");
   const [isTransferring, setIsTransferring] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(false);
+  const soundEnabledRef = useRef(false);
+  const chimeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previousCalledQueuesRef = useRef<Map<number, string | null> | null>(null);
 
   const selectedCounter = useMemo(
     () => counters.find((counter) => counter.id === selectedCounterId) ?? null,
@@ -133,10 +139,52 @@ export function StaffTerminalPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isTransferring, transferQueue]);
 
+  useEffect(() => {
+    soundEnabledRef.current = false;
+    setSoundEnabled(false);
+    previousCalledQueuesRef.current = null;
+    if (!branding.chimeUrl) {
+      chimeAudioRef.current = null;
+      return;
+    }
+    const audio = new Audio(branding.chimeUrl);
+    audio.setAttribute("referrerpolicy", "no-referrer");
+    audio.preload = "auto";
+    audio.volume = 0.8;
+    chimeAudioRef.current = audio;
+    return () => {
+      audio.pause();
+      if (chimeAudioRef.current === audio) chimeAudioRef.current = null;
+    };
+  }, [branding.chimeUrl]);
+
+  const playQueueChime = useCallback(() => {
+    const audio = chimeAudioRef.current;
+    if (!soundEnabledRef.current || !audio) return;
+    audio.currentTime = 0;
+    void audio.play().catch(() => {
+      soundEnabledRef.current = false;
+      setSoundEnabled(false);
+      setError("Chime playback was blocked. Enable sound again or check the MP3 URL.");
+    });
+  }, []);
+
+  const applySnapshot = useCallback((response: StaffQueueSnapshot) => {
+    const activeQueues = [...response.called, ...response.serving];
+    const nextCalledQueues = new Map<number, string | null>(activeQueues.map((queue) => [queue.id, queue.called_at]));
+    const previous = previousCalledQueuesRef.current;
+    const hasNewCall = previous !== null && activeQueues.some((queue) =>
+      !previous.has(queue.id) || previous.get(queue.id) !== queue.called_at,
+    );
+    if (hasNewCall) playQueueChime();
+    previousCalledQueuesRef.current = nextCalledQueues;
+    setSnapshot(response);
+  }, [playQueueChime]);
+
   const refreshSnapshot = useCallback(async (counterId: number) => {
     const response = await getStaffCounterQueues(counterId);
-    setSnapshot(response);
-  }, []);
+    applySnapshot(response);
+  }, [applySnapshot]);
 
   useEffect(() => {
     let active = true;
@@ -174,11 +222,12 @@ export function StaffTerminalPage() {
     }
     let active = true;
     let stopLive: (() => void) | null = null;
+    previousCalledQueuesRef.current = null;
     const load = async () => {
       try {
         const response = await getStaffCounterQueues(selectedCounterId);
         if (!active) return;
-        setSnapshot(response);
+        applySnapshot(response);
         setError("");
         setIsLoadingSnapshot(false);
         if (!stopLive) {
@@ -206,7 +255,7 @@ export function StaffTerminalPage() {
       active = false;
       stopLive?.();
     };
-  }, [navigate, selectedCounterId]);
+  }, [applySnapshot, navigate, selectedCounterId]);
 
   function handleCounterChange(value: string) {
     const id = Number(value);
@@ -215,6 +264,43 @@ export function StaffTerminalPage() {
     window.localStorage.setItem(COUNTER_STORAGE_KEY, String(id));
     setServiceGroupFilter("all");
     setMessage("");
+  }
+
+  async function toggleSound() {
+    const audio = chimeAudioRef.current;
+    if (!audio) {
+      setError("No valid MP3 chime URL is configured. Ask your Super Admin to configure it in Settings.");
+      return;
+    }
+    if (soundEnabledRef.current) {
+      soundEnabledRef.current = false;
+      setSoundEnabled(false);
+      setMessage("Queue sound notifications are off.");
+      return;
+    }
+    try {
+      audio.currentTime = 0;
+      await audio.play();
+      soundEnabledRef.current = true;
+      setSoundEnabled(true);
+      setMessage("Queue sound notifications are on.");
+    } catch {
+      setError("The browser could not play the configured MP3. Check the URL and browser audio permissions.");
+    }
+  }
+
+  async function testQueueChime() {
+    const audio = chimeAudioRef.current;
+    if (!audio) {
+      setError("No valid MP3 chime URL is configured. Ask your Super Admin to configure it in Settings.");
+      return;
+    }
+    try {
+      audio.currentTime = 0;
+      await audio.play();
+    } catch {
+      setError("The browser could not play the configured MP3. Check the URL and browser audio permissions.");
+    }
   }
 
   async function handleManualRefresh() {
@@ -360,6 +446,12 @@ export function StaffTerminalPage() {
         </div>
         <div className="staff-terminal-header__actions">
           <span className={`staff-live-status staff-live-status--${liveStatus === "connected" ? "connected" : "disconnected"}`} role="status"><span />{liveText(liveStatus)}</span>
+          {branding.chimeUrl ? (
+            <div className="staff-sound-controls" aria-label="Queue sound notifications">
+              <Button variant="secondary" onClick={() => void toggleSound()}>{soundEnabled ? "Sound on" : "Enable sound"}</Button>
+              <Button variant="secondary" onClick={() => void testQueueChime()}>Test Chime</Button>
+            </div>
+          ) : <span className="staff-sound-unavailable">Chime not configured</span>}
           {selectedCounterId ? <Button variant="secondary" onClick={() => void handleManualRefresh()} disabled={isLoadingSnapshot}>Refresh</Button> : null}
           <Button variant="secondary" onClick={() => void handleLogout()}>Sign out</Button>
         </div>

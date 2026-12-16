@@ -52,7 +52,7 @@ The event is a signal to refresh the relevant REST snapshot. It contains no queu
 
 ### `GET /api/public/bootstrap`
 
-Returns active Service Groups and Services needed by the registration form.
+Returns active Service Groups and Services needed by the registration form, together with public organisation branding and optional asset URLs.
 
 **Response `200`:**
 ```json
@@ -75,11 +75,21 @@ Returns active Service Groups and Services needed by the registration form.
       "prefix": "A",
       "service_group_name": "General Enquiries"
     }
-  ]
+  ],
+  "branding": {
+    "organization_name": "Example Organisation",
+    "heading": "Welcome",
+    "description": "Select a service to get a queue number.",
+    "footer_text": "",
+    "logo_url": "https://example.edu.my/assets/logo.svg"
+  },
+  "notifications": {
+    "chime_url": "https://example.edu.my/assets/queue-chime.mp3"
+  }
 }
 ```
 
-Only active Services whose parent Service Group is active are returned.
+`logo_url` and `chime_url` are `null` when their configured values are blank or invalid. The logo accepts public HTTPS URLs ending in `.svg`, `.png` or `.webp`; the notification chime accepts public HTTPS URLs ending in `.mp3`. URLs containing embedded credentials or fragments are rejected. Active Service Groups and active Services whose parent Service Group is active are returned.
 
 ### `GET /api/public/dashboard`
 
