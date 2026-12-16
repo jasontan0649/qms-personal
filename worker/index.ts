@@ -1,48 +1,114 @@
 import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
+import authRoutes, { type AuthBindings } from "./auth";
 
-type Bindings = {
-  DB: D1Database;
-  LIVE_HUB: DurableObjectNamespace;
-  BUSINESS_TIME_ZONE?: string;
+type Bindings = AuthBindings;
+
+type AppEnv = { Bindings: Bindings };
+
+type ServiceGroupRow = {
+  id: number;
+  prefix: string;
+  display_name: string;
+  slug: string;
+  color_hex: string;
+  wait_sla_minutes: number;
 };
-type Env = { Bindings: Bindings };
-const app = new Hono<Env>().basePath("/api");
 
-function nowIso() {
+type ServiceRow = {
+  id: number;
+  display_name: string;
+  service_group_id: number;
+  prefix: string;
+  service_group_name: string;
+};
+
+type QueueStatus = "waiting" | "called" | "serving" | "on_hold" | "completed" | "no_show" | "cancelled";
+
+type DashboardQueueRow = {
+  queue_number: string;
+  status: "waiting" | "called" | "serving";
+  priority_level: number;
+  service_group_id: number;
+  service_group_name: string;
+  service_group_slug: string;
+  prefix: string;
+  color_hex: string;
+  counter_name: string | null;
+};
+
+const app = new Hono<AppEnv>().basePath("/api");
+const DEFAULT_TIME_ZONE = "Asia/Kuala_Lumpur";
+const DEFAULT_QUEUE_PADDING = 3;
+
+function failure(message: string, status = 400): Response {
+  return Response.json({ error: message }, { status });
+}
+
+function nowIso(): string {
   return new Date().toISOString();
 }
 
-function businessDate(timeZone = "UTC") {
-  return new Intl.DateTimeFormat("en-CA", {
+function randomHex(byteLength = 32): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+function isValidTimeZone(value: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function getSetting(
+  db: D1Database,
+  key: string,
+  fallback: string,
+): Promise<string> {
+  const row = await db
+    .prepare("SELECT config_value FROM Config_File WHERE config_key = ?")
+    .bind(key)
+    .first<{ config_value: string | null }>();
+
+  return row?.config_value ?? fallback;
+}
+
+async function getApplicationTimeZone(db: D1Database): Promise<string> {
+  const configured = await getSetting(db, "app.timezone", DEFAULT_TIME_ZONE);
+  return isValidTimeZone(configured) ? configured : DEFAULT_TIME_ZONE;
+}
+
+function getBusinessDate(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  }).format(new Date());
+  }).formatToParts(date);
+
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
 }
 
-function token() {
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+function normaliseStudentId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length >= 1 && trimmed.length <= 100 ? trimmed : null;
 }
 
-function error(message: string, status = 400) {
-  return Response.json({ error: message }, { status });
+function normaliseEmail(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const email = value.trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  return email;
 }
 
-type QueueAction = "recall" | "resume" | "hold" | "no_show" | "complete";
-
-function isQueueAction(value: unknown): value is QueueAction {
-  return value === "recall" || value === "resume" || value === "hold" ||
-    value === "no_show" || value === "complete";
-}
-
-// Publish a small, non-sensitive event after a successful database mutation.
-// The Durable Object broadcasts the event; clients then reload their own data via REST.
-async function publishQueueChange(env: Bindings, action: string) {
+async function publishQueueChange(env: Bindings, action: string): Promise<void> {
   try {
-    const id = env.LIVE_HUB.idFromName("queue-management-global");
+    const id = env.LIVE_HUB.idFromName("qms-personal-global");
     const hub = env.LIVE_HUB.get(id);
     const response = await hub.fetch("https://qms-live-hub/broadcast", {
       method: "POST",
@@ -55,373 +121,519 @@ async function publishQueueChange(env: Bindings, action: string) {
     });
 
     if (!response.ok) {
-      console.error("Queue event broadcast failed", response.status);
+      console.error("Queue notification failed", response.status);
     }
   } catch (err) {
-    // Queue operations should remain successful even if real-time notification fails.
-    console.error("Queue event broadcast failed", err);
+    // A notification failure must not undo an already committed queue operation.
+    console.error("Queue notification failed", err);
   }
 }
+
+async function readJson<T>(request: Request): Promise<T | null> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
 
 app.get("/health", async (c) => {
   try {
     const result = await c.env.DB.prepare("SELECT 1 AS ok").first<{ ok: number }>();
-    return c.json({ status: "ok", database: result?.ok === 1 ? "connected" : "unknown" });
+    return c.json({
+      status: "ok",
+      database: result?.ok === 1 ? "connected" : "unknown",
+    });
   } catch (err) {
     console.error("Health check failed", err);
-    return error("Database connection failed", 503);
+    return failure("Database connection failed.", 503);
   }
 });
 
-// WebSocket clients connect to one shared Durable Object for this MVP.
+// The Durable Object only broadcasts generic change notifications.
+// It never receives or broadcasts student details or public queue references.
 app.get("/live", (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") {
-    return error("WebSocket upgrade required.", 426);
+    return failure("WebSocket upgrade required.", 426);
   }
 
-  const id = c.env.LIVE_HUB.idFromName("queue-management-global");
-  const hub = c.env.LIVE_HUB.get(id);
-  return hub.fetch(c.req.raw);
+  const id = c.env.LIVE_HUB.idFromName("qms-personal-global");
+  return c.env.LIVE_HUB.get(id).fetch(c.req.raw);
 });
 
-app.get("/bootstrap", async (c) => {
-  const [groups, services, counters] = await Promise.all([
-    c.env.DB.prepare("SELECT id, prefix, display_name, wait_sla_minutes FROM Service_Group WHERE is_active = 1 ORDER BY prefix").all(),
-    c.env.DB.prepare("SELECT id, service_name, display_name, service_group_id FROM Service WHERE is_active = 1 ORDER BY service_group_id, display_name").all(),
-    c.env.DB.prepare("SELECT id, counter_name, display_name, service_group_id FROM Counter WHERE is_active = 1 ORDER BY id").all(),
-  ]);
-  return c.json({ groups: groups.results, services: services.results, counters: counters.results });
-});
+// ---------------------------------------------------------------------------
+// Public bootstrap and dashboard
+// ---------------------------------------------------------------------------
 
-app.get("/overview", async (c) => {
-  const [groups, counters] = await Promise.all([
+app.get("/public/bootstrap", async (c) => {
+  const [groups, services] = await Promise.all([
     c.env.DB.prepare(`
-      SELECT sg.id, sg.prefix, sg.display_name,
-             COUNT(q.id) AS waiting_count
-      FROM Service_Group sg
-      LEFT JOIN Queue q
-        ON q.current_service_group_id = sg.id AND q.status = 'waiting'
-      WHERE sg.is_active = 1
-      GROUP BY sg.id
-      ORDER BY sg.prefix
-    `).all(),
+      SELECT id, prefix, display_name, slug, color_hex, wait_sla_minutes
+      FROM Service_Group
+      WHERE is_active = 1
+      ORDER BY display_name
+    `).all<ServiceGroupRow>(),
     c.env.DB.prepare(`
-      SELECT c.id, c.counter_name, c.display_name, c.service_group_id,
-        (SELECT q.queue_number FROM Queue q
-         WHERE q.current_counter_id = c.id AND q.status = 'called'
-         ORDER BY q.called_at DESC LIMIT 1) AS current_number
-      FROM Counter c
-      WHERE c.is_active = 1
-      ORDER BY c.id
-    `).all(),
+      SELECT
+        s.id,
+        s.display_name,
+        s.service_group_id,
+        sg.prefix,
+        sg.display_name AS service_group_name
+      FROM Service s
+      JOIN Service_Group sg ON sg.id = s.service_group_id
+      WHERE s.is_active = 1 AND sg.is_active = 1
+      ORDER BY sg.display_name, s.display_name
+    `).all<ServiceRow>(),
   ]);
-  return c.json({ groups: groups.results, counters: counters.results, generated_at: nowIso() });
+
+  return c.json({
+    groups: groups.results,
+    services: services.results,
+  });
 });
 
-app.post("/queues", async (c) => {
-  const body = await c.req.json<{
-    student_id?: string;
-    student_name?: string;
-    student_email?: string;
-    academic_programme?: string;
-    service_id?: number;
-    issue_description?: string;
-    privacy_consent?: boolean;
-  }>();
+async function loadDashboard(
+  db: D1Database,
+  timeZone: string,
+  selectedSlug?: string,
+): Promise<Response> {
+  const now = new Date();
+  const date = getBusinessDate(now, timeZone);
 
-  const studentId = body.student_id?.trim();
-  const studentName = body.student_name?.trim();
-  const studentEmail = body.student_email?.trim();
-  const serviceId = Number(body.service_id);
-  if (!studentId || !studentName || !studentEmail || !Number.isInteger(serviceId)) {
-    return error("Student ID, name, email and service are required.");
+  let selectedGroupId: number | null = null;
+  if (selectedSlug) {
+    const selectedGroup = await db.prepare(`
+      SELECT id
+      FROM Service_Group
+      WHERE slug = ? AND is_active = 1
+    `).bind(selectedSlug).first<{ id: number }>();
+
+    if (!selectedGroup) return failure("Service Group not found.", 404);
+    selectedGroupId = selectedGroup.id;
   }
-  if (!/^\S+@\S+\.\S+$/.test(studentEmail)) return error("Enter a valid email address.");
-  if (body.privacy_consent !== true) return error("Consent is required to create a ticket.");
 
-  const service = await c.env.DB.prepare(
-    "SELECT id, service_group_id, is_active FROM Service WHERE id = ?"
-  ).bind(serviceId).first<{ id: number; service_group_id: number; is_active: number }>();
-  if (!service || service.is_active !== 1) return error("Selected service is unavailable.", 404);
+  const groupsPromise = selectedGroupId === null
+    ? db.prepare(`
+        SELECT
+          sg.id,
+          sg.prefix,
+          sg.display_name,
+          sg.slug,
+          sg.color_hex,
+          COUNT(q.id) AS waiting_count
+        FROM Service_Group sg
+        LEFT JOIN Queue q
+          ON q.current_service_group_id = sg.id
+          AND q.queue_date = ?
+          AND q.status = 'waiting'
+        WHERE sg.is_active = 1
+        GROUP BY sg.id
+        ORDER BY sg.display_name
+      `).bind(date).all()
+    : db.prepare(`
+        SELECT
+          sg.id,
+          sg.prefix,
+          sg.display_name,
+          sg.slug,
+          sg.color_hex,
+          COUNT(q.id) AS waiting_count
+        FROM Service_Group sg
+        LEFT JOIN Queue q
+          ON q.current_service_group_id = sg.id
+          AND q.queue_date = ?
+          AND q.status = 'waiting'
+        WHERE sg.is_active = 1 AND sg.id = ?
+        GROUP BY sg.id
+      `).bind(date, selectedGroupId).all();
 
-  const group = await c.env.DB.prepare(
-    "SELECT id, prefix FROM Service_Group WHERE id = ? AND is_active = 1"
-  ).bind(service.service_group_id).first<{ id: number; prefix: string }>();
-  if (!group) return error("Service group is unavailable.", 404);
-
-  const date = businessDate(c.env.BUSINESS_TIME_ZONE || "UTC");
-  const timestamp = nowIso();
-  const seq = await c.env.DB.prepare(`
-    UPDATE Service_Group
-    SET last_queue_number = CASE WHEN last_queue_date = ? THEN last_queue_number + 1 ELSE 1 END,
-        last_queue_date = ?
-    WHERE id = ? AND is_active = 1
-    RETURNING last_queue_number
-  `).bind(date, date, group.id).first<{ last_queue_number: number }>();
-  if (!seq) return error("Unable to allocate a queue number.", 500);
-
-  const queueNumber = `${group.prefix}-${String(seq.last_queue_number).padStart(3, "0")}`;
-  const publicToken = token();
-  const insert = await c.env.DB.prepare(`
-    INSERT INTO Queue (
-      public_token, student_id, student_name, student_email, academic_programme,
-      privacy_consent, privacy_consent_at, issued_service_id, current_service_group_id,
-      queue_date, queue_number, issue_description, status, priority_level,
-      arrival_at, current_queue_entered_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'waiting', 0, ?, ?, ?, ?)
-  `).bind(
-    publicToken, studentId, studentName, studentEmail,
-    body.academic_programme?.trim() || null, timestamp, serviceId, group.id,
-    date, queueNumber, body.issue_description?.trim() || null,
-    timestamp, timestamp, timestamp, timestamp,
-  ).run();
-
-  await publishQueueChange(c.env, "created");
-  return c.json({ id: insert.meta.last_row_id, queue_number: queueNumber, public_token: publicToken, status: "waiting" }, 201);
-});
-
-app.get("/queues/:token", async (c) => {
-  const publicToken = c.req.param("token");
-  const queue = await c.env.DB.prepare(`
-    SELECT q.id, q.queue_number, q.status, q.arrival_at, q.called_at,
-           q.completed_at, sg.prefix, sg.display_name AS service_group,
-           c.display_name AS counter_name,
-           CASE WHEN q.status = 'waiting' THEN (
-             SELECT COUNT(*) + 1 FROM Queue ahead
-             WHERE ahead.current_service_group_id = q.current_service_group_id
-               AND ahead.status = 'waiting'
-               AND (
-                 ahead.priority_level > q.priority_level OR
-                 (ahead.priority_level = q.priority_level AND
-                   (CASE WHEN ahead.priority_level = 1 THEN ahead.arrival_at ELSE ahead.current_queue_entered_at END)
-                   < (CASE WHEN q.priority_level = 1 THEN q.arrival_at ELSE q.current_queue_entered_at END)) OR
-                 (ahead.priority_level = q.priority_level AND
-                   (CASE WHEN ahead.priority_level = 1 THEN ahead.arrival_at ELSE ahead.current_queue_entered_at END)
-                   = (CASE WHEN q.priority_level = 1 THEN q.arrival_at ELSE q.current_queue_entered_at END)
-                   AND ahead.id < q.id)
-               )
-           ) ELSE 0 END AS queue_position
+  const queuesPromise = db.prepare(`
+    SELECT
+      q.queue_number,
+      q.status,
+      q.priority_level,
+      sg.id AS service_group_id,
+      sg.display_name AS service_group_name,
+      sg.slug AS service_group_slug,
+      sg.prefix,
+      sg.color_hex,
+      c.display_name AS counter_name
     FROM Queue q
     JOIN Service_Group sg ON sg.id = q.current_service_group_id
     LEFT JOIN Counter c ON c.id = q.current_counter_id
-    WHERE q.public_token = ?
-  `).bind(publicToken).first();
-  if (!queue) return error("Ticket not found.", 404);
-  return c.json(queue);
+    WHERE q.queue_date = ?
+      AND q.status IN ('waiting', 'called', 'serving')
+      AND sg.is_active = 1
+      AND (? IS NULL OR sg.id = ?)
+    ORDER BY
+      CASE WHEN q.status = 'waiting' THEN 1 ELSE 0 END ASC,
+      CASE WHEN q.status = 'waiting' THEN q.priority_level ELSE 0 END DESC,
+      CASE
+        WHEN q.status = 'waiting' AND q.priority_level = 1 THEN q.arrival_at
+        WHEN q.status = 'waiting' THEN q.current_queue_entered_at
+        ELSE q.called_at
+      END ASC,
+      q.id ASC
+  `).bind(date, selectedGroupId, selectedGroupId).all<DashboardQueueRow>();
+
+  const [groups, queues] = await Promise.all([groupsPromise, queuesPromise]);
+  const called = queues.results.filter((queue) => queue.status === "called" || queue.status === "serving");
+  const waiting = queues.results.filter((queue) => queue.status === "waiting");
+
+  return Response.json({
+    business_date: date,
+    timezone: timeZone,
+    groups: groups.results,
+    called,
+    waiting,
+    generated_at: nowIso(),
+  });
+}
+
+app.get("/public/dashboard", async (c) => {
+  const timeZone = await getApplicationTimeZone(c.env.DB);
+  return loadDashboard(c.env.DB, timeZone);
 });
 
-app.post("/queues/:token/cancel", async (c) => {
-  const publicToken = c.req.param("token");
-  const timestamp = nowIso();
-  const result = await c.env.DB.prepare(`
-    UPDATE Queue SET status = 'cancelled', cancelled_at = ?, updated_at = ?
-    WHERE public_token = ? AND status = 'waiting'
-  `).bind(timestamp, timestamp, publicToken).run();
-  if (!result.meta.changes) return error("Ticket cannot be cancelled. It may already be called or closed.", 409);
-  await publishQueueChange(c.env, "cancelled");
-  return c.json({ success: true });
+app.get("/public/dashboard/:serviceGroupSlug", async (c) => {
+  const timeZone = await getApplicationTimeZone(c.env.DB);
+  return loadDashboard(c.env.DB, timeZone, c.req.param("serviceGroupSlug"));
 });
 
-app.get("/counters/:counterId/queue", async (c) => {
-  const counterId = Number(c.req.param("counterId"));
-  if (!Number.isInteger(counterId)) return error("Invalid counter.");
-  const counter = await c.env.DB.prepare("SELECT id, service_group_id FROM Counter WHERE id = ? AND is_active = 1")
-    .bind(counterId).first<{ id: number; service_group_id: number }>();
-  if (!counter) return error("Counter not found.", 404);
-  const [waiting, active, held] = await Promise.all([
+// ---------------------------------------------------------------------------
+// Public queue registration, tracking and lookup
+// ---------------------------------------------------------------------------
+
+app.post("/public/queues", async (c) => {
+  const body = await readJson<{
+    student_id?: unknown;
+    student_email?: unknown;
+    service_id?: unknown;
+    privacy_consent?: unknown;
+  }>(c.req.raw);
+
+  if (!body) return failure("A valid JSON request body is required.");
+
+  const studentId = normaliseStudentId(body.student_id);
+  const studentEmail = normaliseEmail(body.student_email);
+  const serviceId = Number(body.service_id);
+
+  if (!studentId) return failure("A valid Student ID is required.");
+  if (!studentEmail) return failure("A valid email address is required.");
+  if (!Number.isSafeInteger(serviceId) || serviceId <= 0) return failure("A valid Service must be selected.");
+  if (body.privacy_consent !== true) return failure("Privacy consent is required.");
+
+  const [settingsResult, service] = await Promise.all([
     c.env.DB.prepare(`
-      SELECT id, queue_number, student_name, student_id, issue_description,
-             arrival_at, current_queue_entered_at, priority_level
-      FROM Queue
-      WHERE current_service_group_id = ? AND status = 'waiting'
-        AND (current_counter_id IS NULL OR current_counter_id = ?)
-      ORDER BY priority_level DESC,
-        CASE WHEN priority_level = 1 THEN arrival_at ELSE current_queue_entered_at END ASC,
-        id ASC
-    `).bind(counter.service_group_id, counterId).all(),
+      SELECT config_key, config_value
+      FROM Config_File
+      WHERE config_key IN ('app.timezone', 'queue.registration_enabled', 'queue.number_padding')
+    `).all<{ config_key: string; config_value: string | null }>(),
     c.env.DB.prepare(`
-      SELECT id, queue_number, student_name, student_id, issue_description, status
-      FROM Queue WHERE current_counter_id = ? AND status = 'called'
-      ORDER BY called_at DESC LIMIT 1
-    `).bind(counterId).first(),
-    c.env.DB.prepare(`
-      SELECT id, queue_number, student_name, student_id
-      FROM Queue WHERE current_counter_id = ? AND status = 'on_hold'
-      ORDER BY updated_at
-    `).bind(counterId).all(),
+      SELECT
+        s.id,
+        s.service_group_id,
+        sg.prefix
+      FROM Service s
+      JOIN Service_Group sg ON sg.id = s.service_group_id
+      WHERE s.id = ?
+        AND s.is_active = 1
+        AND sg.is_active = 1
+    `).bind(serviceId).first<{ id: number; service_group_id: number; prefix: string }>(),
   ]);
-  return c.json({ waiting: waiting.results, active: active ?? null, held: held.results });
+
+  if (!service) return failure("The selected Service is unavailable.", 404);
+
+  const settings = new Map(
+    settingsResult.results.map((row) => [row.config_key, row.config_value ?? ""]),
+  );
+  if ((settings.get("queue.registration_enabled") ?? "true").toLowerCase() !== "true") {
+    return failure("Queue registration is currently unavailable.", 503);
+  }
+
+  const configuredTimeZone = settings.get("app.timezone") || DEFAULT_TIME_ZONE;
+  const timeZone = isValidTimeZone(configuredTimeZone) ? configuredTimeZone : DEFAULT_TIME_ZONE;
+  const timestamp = nowIso();
+  const queueDate = getBusinessDate(new Date(timestamp), timeZone);
+
+  const configuredPadding = Number(settings.get("queue.number_padding") || DEFAULT_QUEUE_PADDING);
+  const numberPadding = Number.isInteger(configuredPadding)
+    ? Math.min(6, Math.max(1, configuredPadding))
+    : DEFAULT_QUEUE_PADDING;
+  const publicRef = randomHex(32);
+
+  // The sequence increment and queue insert commit or roll back together.
+  // D1 batch executes statements in order in one SQLite transaction.
+  const [sequenceResult, insertResult] = await c.env.DB.batch([
+    c.env.DB.prepare(`
+      INSERT INTO Queue_Number_Sequence (
+        service_group_id, queue_date, last_queue_number, updated_at
+      )
+      VALUES (?, ?, 1, ?)
+      ON CONFLICT (service_group_id, queue_date)
+      DO UPDATE SET
+        last_queue_number = Queue_Number_Sequence.last_queue_number + 1,
+        updated_at = excluded.updated_at
+      RETURNING last_queue_number
+    `).bind(service.service_group_id, queueDate, timestamp),
+    c.env.DB.prepare(`
+      INSERT INTO Queue (
+        public_ref,
+        student_id,
+        student_email,
+        privacy_consent,
+        privacy_consent_at,
+        issued_service_id,
+        current_service_id,
+        current_service_group_id,
+        current_counter_id,
+        queue_date,
+        timezone_at_issue,
+        queue_number,
+        status,
+        priority_level,
+        arrival_at,
+        current_queue_entered_at,
+        created_at,
+        updated_at
+      )
+      SELECT
+        ?, ?, ?, 1, ?, ?, ?, ?, NULL, ?, ?,
+        sg.prefix || printf('%0*d', ?, seq.last_queue_number),
+        'waiting', 0, ?, ?, ?, ?
+      FROM Queue_Number_Sequence seq
+      JOIN Service_Group sg ON sg.id = seq.service_group_id
+      WHERE seq.service_group_id = ? AND seq.queue_date = ?
+      RETURNING id, queue_number
+    `).bind(
+      publicRef,
+      studentId,
+      studentEmail,
+      timestamp,
+      service.id,
+      service.id,
+      service.service_group_id,
+      queueDate,
+      timeZone,
+      numberPadding,
+      timestamp,
+      timestamp,
+      timestamp,
+      timestamp,
+      service.service_group_id,
+      queueDate,
+    ),
+  ]);
+
+  const createdQueue = insertResult.results?.[0] as { id: number; queue_number: string } | undefined;
+  if (!sequenceResult.success || !createdQueue) {
+    return failure("Unable to create a queue number.", 500);
+  }
+
+  await publishQueueChange(c.env, "created");
+
+  c.header("Cache-Control", "no-store");
+  return c.json({
+    public_ref: publicRef,
+    tracking_path: `/queue/${publicRef}`,
+    student_id: studentId,
+    queue_number: createdQueue.queue_number,
+    queue_date: queueDate,
+    timezone: timeZone,
+    status: "waiting",
+    created_at: timestamp,
+  }, 201);
 });
 
-app.post("/counters/:counterId/call-next", async (c) => {
-  const counterId = Number(c.req.param("counterId"));
-  const counter = await c.env.DB.prepare("SELECT id, service_group_id FROM Counter WHERE id = ? AND is_active = 1")
-    .bind(counterId).first<{ id: number; service_group_id: number }>();
-  if (!counter) return error("Counter not found.", 404);
+app.get("/public/queues/:publicRef", async (c) => {
+  const publicRef = c.req.param("publicRef");
+  if (!/^[0-9a-f]{64}$/.test(publicRef)) return failure("Queue not found.", 404);
 
-  const timestamp = nowIso();
+  const timeZone = await getApplicationTimeZone(c.env.DB);
+  const today = getBusinessDate(new Date(), timeZone);
+
   const queue = await c.env.DB.prepare(`
-    UPDATE Queue
-    SET status = 'called', current_counter_id = ?,
-        called_at = COALESCE(called_at, ?), updated_at = ?
-    WHERE id = (
-      SELECT id FROM Queue
-      WHERE current_service_group_id = ? AND status = 'waiting'
-        AND (current_counter_id IS NULL OR current_counter_id = ?)
-        AND NOT EXISTS (
-          SELECT 1 FROM Queue active
-          WHERE active.current_counter_id = ? AND active.status = 'called'
+    SELECT
+      q.id,
+      q.public_ref,
+      q.student_id,
+      q.queue_number,
+      q.queue_date,
+      q.timezone_at_issue,
+      q.status,
+      q.arrival_at,
+      q.called_at,
+      q.started_at,
+      q.completed_at,
+      s.display_name AS service_name,
+      sg.display_name AS service_group_name,
+      sg.slug AS service_group_slug,
+      sg.prefix AS service_group_prefix,
+      sg.color_hex AS service_group_color,
+      c.display_name AS counter_name,
+      CASE
+        WHEN q.status = 'waiting' AND q.queue_date = ? THEN (
+          SELECT COUNT(*) + 1
+          FROM Queue ahead
+          WHERE ahead.queue_date = q.queue_date
+            AND ahead.current_service_group_id = q.current_service_group_id
+            AND ahead.status = 'waiting'
+            AND (
+              ahead.priority_level > q.priority_level
+              OR (
+                ahead.priority_level = q.priority_level
+                AND (
+                  CASE WHEN ahead.priority_level = 1 THEN ahead.arrival_at
+                       ELSE ahead.current_queue_entered_at END
+                  <
+                  CASE WHEN q.priority_level = 1 THEN q.arrival_at
+                       ELSE q.current_queue_entered_at END
+                  OR (
+                    CASE WHEN ahead.priority_level = 1 THEN ahead.arrival_at
+                         ELSE ahead.current_queue_entered_at END
+                    =
+                    CASE WHEN q.priority_level = 1 THEN q.arrival_at
+                         ELSE q.current_queue_entered_at END
+                    AND ahead.id < q.id
+                  )
+                )
+              )
+            )
         )
-      ORDER BY priority_level DESC,
-        CASE WHEN priority_level = 1 THEN arrival_at ELSE current_queue_entered_at END ASC,
-        id ASC LIMIT 1
-    ) AND status = 'waiting'
-    RETURNING id, queue_number, student_name, student_id, issue_description
-  `).bind(counterId, timestamp, timestamp, counter.service_group_id, counterId, counterId)
-    .first<{ id: number; queue_number: string; student_name: string; student_id: string; issue_description: string | null }>();
-  if (!queue) return error("There are no waiting students for this counter.", 404);
-
-  const attempt = await c.env.DB.prepare("SELECT COALESCE(MAX(call_attempt), 0) + 1 AS next_attempt FROM Queue_Call WHERE queue_id = ?")
-    .bind(queue.id).first<{ next_attempt: number }>();
-  await c.env.DB.prepare(`
-    INSERT INTO Queue_Call (queue_id, counter_id, staff_id, call_attempt, called_at, outcome)
-    VALUES (?, ?, 1, ?, ?, 'pending')
-  `).bind(queue.id, counterId, attempt?.next_attempt ?? 1, timestamp).run();
-  await publishQueueChange(c.env, "called");
-  return c.json({ queue, call_attempt: attempt?.next_attempt ?? 1 });
-});
-
-app.post("/queues/:id/action", async (c) => {
-  const id = Number(c.req.param("id"));
-  const body = await c.req.json<{ action?: string }>();
-  const action = body.action;
-  if (!Number.isInteger(id) || !isQueueAction(action)) return error("Invalid queue action.");
-  const timestamp = nowIso();
-  const queue = await c.env.DB.prepare("SELECT id, status FROM Queue WHERE id = ?").bind(id)
-    .first<{ id: number; status: string }>();
-  if (!queue) return error("Queue not found.", 404);
-
-  if (action === "resume") {
-    if (queue.status !== "on_hold") return error("Only a held ticket can be resumed.", 409);
-    const count = await c.env.DB.prepare("SELECT COUNT(*) AS attempts FROM Queue_Call WHERE queue_id = ?")
-      .bind(id).first<{ attempts: number }>();
-    const previousCall = await c.env.DB.prepare("SELECT counter_id FROM Queue_Call WHERE queue_id = ? ORDER BY call_attempt DESC LIMIT 1")
-      .bind(id).first<{ counter_id: number }>();
-    const nextAttempt = (count?.attempts ?? 0) + 1;
-    const result = await c.env.DB.batch([
-      c.env.DB.prepare("UPDATE Queue SET status = 'called', called_at = ?, updated_at = ? WHERE id = ? AND status = 'on_hold'")
-        .bind(timestamp, timestamp, id),
-      c.env.DB.prepare("INSERT INTO Queue_Call (queue_id, counter_id, staff_id, call_attempt, called_at, outcome) VALUES (?, ?, 1, ?, ?, 'pending')")
-        .bind(id, previousCall?.counter_id ?? 1, nextAttempt, timestamp),
-    ]);
-    if (!result[0].meta.changes) return error("Queue status changed; refresh and try again.", 409);
-    await publishQueueChange(c.env, action);
-    return c.json({ success: true, action });
-  }
-
-  if (action === "recall") {
-    if (queue.status !== "called") return error("Only a currently called ticket can be recalled.", 409);
-    const count = await c.env.DB.prepare("SELECT COUNT(*) AS attempts FROM Queue_Call WHERE queue_id = ?")
-      .bind(id).first<{ attempts: number }>();
-    if ((count?.attempts ?? 0) >= 3) return error("Maximum of two recalls has been reached.", 409);
-    const previous = await c.env.DB.prepare("UPDATE Queue_Call SET outcome = 'recalled', ended_at = ? WHERE queue_id = ? AND outcome = 'pending'")
-      .bind(timestamp, id).run();
-    const activeCall = await c.env.DB.prepare("SELECT counter_id FROM Queue_Call WHERE queue_id = ? ORDER BY call_attempt DESC LIMIT 1")
-      .bind(id).first<{ counter_id: number }>();
-    const nextAttempt = (count?.attempts ?? 0) + 1;
-    await c.env.DB.prepare("INSERT INTO Queue_Call (queue_id, counter_id, staff_id, call_attempt, called_at, outcome) VALUES (?, ?, 1, ?, ?, 'pending')")
-      .bind(id, activeCall?.counter_id ?? 1, nextAttempt, timestamp).run();
-    await c.env.DB.prepare("UPDATE Queue SET updated_at = ? WHERE id = ?").bind(timestamp, id).run();
-    await publishQueueChange(c.env, action);
-    return c.json({ success: true, action });
-  }
-
-  if (!["called", "on_hold"].includes(queue.status)) return error("This ticket is not active at a counter.", 409);
-  const status = action === "hold" ? "on_hold" : action === "no_show" ? "no_show" : "completed";
-  const outcome = action === "hold" ? "held" : action === "no_show" ? "no_show" : "completed";
-  const result = await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE Queue SET status = ?, completed_at = CASE WHEN ? = 'completed' THEN ? ELSE completed_at END, updated_at = ? WHERE id = ? AND status IN ('called', 'on_hold')")
-      .bind(status, status, timestamp, timestamp, id),
-    c.env.DB.prepare("UPDATE Queue_Call SET outcome = ?, ended_at = ? WHERE queue_id = ? AND outcome = 'pending'")
-      .bind(outcome, timestamp, id),
-  ]);
-  if (!result[0].meta.changes) return error("Queue status changed; refresh and try again.", 409);
-  await publishQueueChange(c.env, action);
-  return c.json({ success: true, action });
-});
-
-app.post("/queues/:id/transfer", async (c) => {
-  const id = Number(c.req.param("id"));
-  const body = await c.req.json<{
-    to_counter_id?: number;
-    transfer_mode?: "express" | "standard";
-    transfer_reason?: string;
-    handover_note?: string;
+        ELSE 0
+      END AS queue_position,
+      (
+        SELECT active.queue_number
+        FROM Queue active
+        WHERE q.queue_date = ?
+          AND active.queue_date = q.queue_date
+          AND active.current_service_group_id = q.current_service_group_id
+          AND active.status IN ('called', 'serving')
+        ORDER BY active.called_at DESC, active.id DESC
+        LIMIT 1
+      ) AS currently_called_number
+    FROM Queue q
+    LEFT JOIN Service s ON s.id = q.current_service_id
+    JOIN Service_Group sg ON sg.id = q.current_service_group_id
+    LEFT JOIN Counter c ON c.id = q.current_counter_id
+    WHERE q.public_ref = ?
+      AND q.status <> 'completed'
+  `).bind(today, today, publicRef).first<{
+    id: number;
+    public_ref: string;
+    student_id: string;
+    queue_number: string;
+    queue_date: string;
+    timezone_at_issue: string;
+    status: QueueStatus;
+    arrival_at: string;
+    called_at: string | null;
+    started_at: string | null;
+    completed_at: string | null;
+    service_name: string | null;
+    service_group_name: string;
+    service_group_slug: string;
+    service_group_prefix: string;
+    service_group_color: string;
+    counter_name: string | null;
+    queue_position: number;
+    currently_called_number: string | null;
   }>();
-  const targetCounterId = Number(body.to_counter_id);
-  const mode = body.transfer_mode;
-  const reason = body.transfer_reason?.trim();
-  const note = body.handover_note?.trim();
-  if (!Number.isInteger(id) || !Number.isInteger(targetCounterId)) return error("Select a destination counter.");
-  if (mode !== "express" && mode !== "standard") return error("Select a valid transfer mode.");
-  if (!reason || !note) return error("Transfer reason and handover note are required.");
 
-  const [queue, target] = await Promise.all([
-    c.env.DB.prepare("SELECT id, current_counter_id, current_service_group_id, current_queue_entered_at, arrival_at, status FROM Queue WHERE id = ?")
-      .bind(id).first<{ id: number; current_counter_id: number | null; current_service_group_id: number; current_queue_entered_at: string; arrival_at: string; status: string }>(),
-    c.env.DB.prepare("SELECT id, service_group_id FROM Counter WHERE id = ? AND is_active = 1")
-      .bind(targetCounterId).first<{ id: number; service_group_id: number }>(),
-  ]);
-  if (!queue) return error("Queue not found.", 404);
-  if (!target) return error("Destination counter not found.", 404);
-  if (!["called", "on_hold"].includes(queue.status)) return error("Only an active or held ticket can be transferred.", 409);
-  if (queue.current_counter_id === targetCounterId) return error("Choose a different counter.");
+  if (!queue) return failure("Queue not found or no longer available.", 404);
 
-  const timestamp = nowIso();
-  const newPriority = mode === "express" ? 1 : 0;
-  const result = await c.env.DB.batch([
-    c.env.DB.prepare(`INSERT INTO Queue_Transfer (
-      queue_id, from_counter_id, to_counter_id, from_service_group_id, to_service_group_id,
-      transfer_mode, transfer_reason, handover_note, transferred_at,
-      previous_queue_entered_at, new_queue_entered_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(id, queue.current_counter_id, targetCounterId, queue.current_service_group_id,
-        target.service_group_id, mode, reason, note, timestamp,
-        queue.current_queue_entered_at, timestamp),
-    c.env.DB.prepare(`UPDATE Queue SET current_counter_id = ?, current_service_group_id = ?,
-      status = 'waiting', priority_level = ?, current_queue_entered_at = ?, updated_at = ?
-      WHERE id = ? AND status IN ('called', 'on_hold')`)
-      .bind(targetCounterId, target.service_group_id, newPriority, timestamp, timestamp, id),
-    c.env.DB.prepare("UPDATE Queue_Call SET outcome = 'transferred', ended_at = ? WHERE queue_id = ? AND outcome = 'pending'")
-      .bind(timestamp, id),
-  ]);
-  if (!result[1].meta.changes) return error("Queue status changed; refresh and try again.", 409);
-  await publishQueueChange(c.env, "transferred");
-  return c.json({ success: true, transfer_mode: mode });
+  c.header("Cache-Control", "no-store");
+  const isCurrentBusinessDay = queue.queue_date === today;
+
+  return c.json({
+    student_id: queue.student_id,
+    queue_number: queue.queue_number,
+    queue_date: queue.queue_date,
+    status: queue.status,
+    display_status: isCurrentBusinessDay ? queue.status : "previous_day",
+    service_name: queue.service_name,
+    service_group: {
+      name: queue.service_group_name,
+      slug: queue.service_group_slug,
+      prefix: queue.service_group_prefix,
+      color_hex: queue.service_group_color,
+    },
+    counter_name: queue.counter_name,
+    queue_position: isCurrentBusinessDay ? queue.queue_position : 0,
+    people_ahead: isCurrentBusinessDay ? Math.max(0, queue.queue_position - 1) : 0,
+    currently_called_number: isCurrentBusinessDay ? queue.currently_called_number : null,
+    arrival_at: queue.arrival_at,
+    called_at: queue.called_at,
+    started_at: queue.started_at,
+    is_current_business_day: isCurrentBusinessDay,
+    tracking_available: true,
+  });
 });
 
-app.get("/queues/:id/history", async (c) => {
-  const id = Number(c.req.param("id"));
-  if (!Number.isInteger(id)) return error("Invalid queue ID.");
-  const [calls, transfers] = await Promise.all([
-    c.env.DB.prepare("SELECT * FROM Queue_Call WHERE queue_id = ? ORDER BY call_attempt")
-      .bind(id).all(),
-    c.env.DB.prepare("SELECT * FROM Queue_Transfer WHERE queue_id = ? ORDER BY transferred_at")
-      .bind(id).all(),
-  ]);
-  return c.json({ calls: calls.results, transfers: transfers.results });
+app.post("/public/queues/find", async (c) => {
+  const body = await readJson<{
+    student_id?: unknown;
+    student_email?: unknown;
+  }>(c.req.raw);
+
+  if (!body) return failure("A valid JSON request body is required.");
+
+  const studentId = normaliseStudentId(body.student_id);
+  const studentEmail = normaliseEmail(body.student_email);
+
+  if (!studentId || !studentEmail) {
+    return failure("Student ID and registered email address are required.");
+  }
+
+  const timeZone = await getApplicationTimeZone(c.env.DB);
+  const today = getBusinessDate(new Date(), timeZone);
+
+  const matches = await c.env.DB.prepare(`
+    SELECT
+      q.public_ref,
+      q.queue_number,
+      q.queue_date,
+      q.status,
+      s.display_name AS service_name,
+      sg.display_name AS service_group_name,
+      c.display_name AS counter_name
+    FROM Queue q
+    LEFT JOIN Service s ON s.id = q.current_service_id
+    JOIN Service_Group sg ON sg.id = q.current_service_group_id
+    LEFT JOIN Counter c ON c.id = q.current_counter_id
+    WHERE q.student_id = ?
+      AND q.student_email = ?
+      AND q.queue_date = ?
+      AND q.status <> 'completed'
+    ORDER BY q.created_at DESC, q.id DESC
+  `).bind(studentId, studentEmail, today).all<Record<string, unknown>>();
+
+  c.header("Cache-Control", "no-store");
+  return c.json({
+    business_date: today,
+    queues: matches.results.map((row: Record<string, unknown>) => ({
+      ...row,
+      tracking_path: `/queue/${String(row.public_ref)}`,
+    })),
+  });
 });
 
-app.notFound((c) => c.json({ error: "API route not found" }, 404));
+// Authentication routes are kept separate from public queue operations.
+app.route("/", authRoutes);
+
+app.notFound((c) => c.json({ error: "API route not found." }, 404));
+
 app.onError((err, c) => {
-  console.error(err);
-  return c.json({ error: "Internal server error" }, 500);
+  // Do not log request bodies or student personal information.
+  console.error("Unhandled API error", err instanceof Error ? err.message : "Unknown error");
+  return c.json({ error: "Internal server error." }, 500);
 });
 
 /**
- * One shared WebSocket hub for the MVP.
- * acceptWebSocket() uses Cloudflare's Hibernation API so idle connections
- * can remain connected without keeping this Durable Object in memory.
+ * One global WebSocket hub for queue-change notifications.
+ * WebSocket Hibernation keeps idle connections from pinning the DO in memory.
  */
 export class QmsLiveHub extends DurableObject {
   async fetch(request: Request): Promise<Response> {
@@ -433,20 +645,27 @@ export class QmsLiveHub extends DurableObject {
       }
 
       const message = await request.text();
+      if (message.length > 1024) {
+        return new Response("Event too large", { status: 413 });
+      }
+
       let delivered = 0;
       for (const socket of this.ctx.getWebSockets()) {
         try {
           socket.send(message);
           delivered += 1;
         } catch (err) {
-          console.warn("Unable to send WebSocket event", err);
+          console.warn("Unable to send queue notification", err);
         }
       }
 
       return Response.json({ delivered });
     }
 
-    if (request.method !== "GET" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+    if (
+      request.method !== "GET" ||
+      request.headers.get("Upgrade")?.toLowerCase() !== "websocket"
+    ) {
       return new Response("Expected a WebSocket upgrade", { status: 426 });
     }
 
@@ -457,9 +676,8 @@ export class QmsLiveHub extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  // Clients only receive events in this MVP; client-to-server messages are ignored.
-  webSocketMessage(_socket: WebSocket, _message: string | ArrayBuffer) {
-    // No client-originated messages are needed for queue notifications.
+  webSocketMessage(_socket: WebSocket, _message: string | ArrayBuffer): void {
+    // Clients only receive notifications; they cannot publish queue changes.
   }
 }
 
